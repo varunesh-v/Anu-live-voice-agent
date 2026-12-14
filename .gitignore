@@ -1,0 +1,22 @@
+# Dependencies & virtualenvs
+node_modules/
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Next.js build & Vercel outputs
+.next/
+out/
+.vercel/
+*.tsbuildinfo
+
+# Environment & secrets (keep .env.example tracked)
+.env
+.env*
+!.env.example
+
+# OS / Editor
+.DS_Store
+*.log

@@ -1,0 +1,209 @@
+"""Custom Pipecat guardrail processors, turn counter, and call duration controller."""
+
+import asyncio
+import re
+from collections.abc import Awaitable, Callable
+
+from loguru import logger
+
+from pipecat.frames.frames import (
+    BotStartedSpeakingFrame,
+    BotStoppedSpeakingFrame,
+    Frame,
+    LLMFullResponseEndFrame,
+    LLMTextFrame,
+)
+from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
+
+_MARKDOWN_RE = re.compile(r"[*_`#]+")
+_WHITESPACE_RE = re.compile(r"\s{2,}")
+_SENSITIVE_DIGIT_RUN_RE = re.compile(r"\b\d{12,19}\b")
+_PROMPT_LEAK_RE = re.compile(
+    r"(?:SHARED_VOICE_RULES|GUARDRAILS_RULES|Unbreakable Guardrails|Opening Instruction:|How You Sound Like a Real Human)",
+    re.IGNORECASE,
+)
+
+
+def sanitize_spoken_text(text: str) -> str:
+    """Clean markdown artifacts and block accidental sensitive-digit or prompt leaks."""
+    if _PROMPT_LEAK_RE.search(text):
+        return ""
+    cleaned = _MARKDOWN_RE.sub("", text)
+    cleaned = _SENSITIVE_DIGIT_RUN_RE.sub("[redacted]", cleaned)
+    cleaned = _WHITESPACE_RE.sub(" ", cleaned)
+    return cleaned
+
+
+class OutputGuardrailProcessor(FrameProcessor):
+    """Strips inline `<think>...</think>` blocks, markdown, and prompt/PII leaks before TTS.
+
+    Runs between the Groq LLM and Sarvam TTS so internal reasoning tokens, markdown
+    symbols, or unsafe echoes never get spoken aloud to the caller.
+    """
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self._in_think = False
+        self._tag_buffer = ""
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection):
+        await super().process_frame(frame, direction)
+
+        if isinstance(frame, LLMTextFrame) and direction == FrameDirection.DOWNSTREAM:
+            cleaned = self._filter_chunk(frame.text)
+            if cleaned:
+                await self.push_frame(LLMTextFrame(text=cleaned), direction)
+            return
+
+        if isinstance(frame, LLMFullResponseEndFrame) and direction == FrameDirection.DOWNSTREAM:
+            tail = self._flush_tail()
+            if tail:
+                await self.push_frame(LLMTextFrame(text=tail), direction)
+            await self.push_frame(frame, direction)
+            return
+
+        await self.push_frame(frame, direction)
+
+    def _filter_chunk(self, chunk: str) -> str:
+        """Consume one streamed LLM text chunk and emit safe spoken characters."""
+        self._tag_buffer += chunk
+        output: list[str] = []
+
+        while self._tag_buffer:
+            if self._in_think:
+                end_idx = self._tag_buffer.find("</think>")
+                if end_idx != -1:
+                    self._tag_buffer = self._tag_buffer[end_idx + len("</think>") :]
+                    self._in_think = False
+                    continue
+                if len(self._tag_buffer) > 7:
+                    self._tag_buffer = self._tag_buffer[-7:]
+                break
+
+            start_idx = self._tag_buffer.find("<think>")
+            if start_idx != -1:
+                if start_idx > 0:
+                    output.append(self._tag_buffer[:start_idx])
+                self._tag_buffer = self._tag_buffer[start_idx + len("<think>") :]
+                self._in_think = True
+                continue
+
+            lt_idx = self._tag_buffer.rfind("<")
+            if lt_idx != -1 and "<think>".startswith(self._tag_buffer[lt_idx:]):
+                if lt_idx > 0:
+                    output.append(self._tag_buffer[:lt_idx])
+                self._tag_buffer = self._tag_buffer[lt_idx:]
+                break
+
+            output.append(self._tag_buffer)
+            self._tag_buffer = ""
+
+        return sanitize_spoken_text("".join(output))
+
+    def _flush_tail(self) -> str:
+        """Flush buffered text at response end when not inside an unclosed think block."""
+        if self._in_think:
+            self._tag_buffer = ""
+            self._in_think = False
+            return ""
+        tail = self._tag_buffer
+        self._tag_buffer = ""
+        return sanitize_spoken_text(tail)
+
+
+# Preserve backwards-compatible symbol name.
+ThinkTagSanitizer = OutputGuardrailProcessor
+
+
+class SpeakingStateTracker(FrameProcessor):
+    """Tracks whether Anu is currently speaking and how many replies she has delivered."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.is_bot_speaking = False
+        self.bot_turns_started = 0
+        self.bot_turns_finished = 0
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection):
+        await super().process_frame(frame, direction)
+        if isinstance(frame, BotStartedSpeakingFrame):
+            self.is_bot_speaking = True
+            self.bot_turns_started += 1
+        elif isinstance(frame, BotStoppedSpeakingFrame):
+            self.is_bot_speaking = False
+            self.bot_turns_finished += 1
+        await self.push_frame(frame, direction)
+
+
+class CallDurationController:
+    """Enforces clean per-call cutoff after 58s (inside the 60s max session ceiling)."""
+
+    def __init__(
+        self,
+        *,
+        max_seconds: int,
+        cut_after_seconds: int | None = 58,
+        speaking_tracker: SpeakingStateTracker,
+        queue_frame: Callable[[Frame], Awaitable[None]],
+        notify_client: Callable[[dict], Awaitable[None]],
+        end_session: Callable[[str], Awaitable[None]],
+        is_close_armed: Callable[[], bool] | None = None,
+    ):
+        self._max_seconds = max(1, max_seconds)
+        if cut_after_seconds is not None and self._max_seconds >= cut_after_seconds:
+            self._cut_seconds = cut_after_seconds
+        else:
+            self._cut_seconds = self._max_seconds
+        self._speaking_tracker = speaking_tracker
+        self._queue_frame = queue_frame
+        self._notify_client = notify_client
+        self._end_session = end_session
+        self._is_close_armed = is_close_armed or (lambda: False)
+        self._task: asyncio.Task | None = None
+        self._stopped = False
+
+    def start(self) -> None:
+        if self._task is None:
+            self._task = asyncio.create_task(self._run(), name="vcompany-call-timer")
+
+    async def stop(self) -> None:
+        self._stopped = True
+        if self._task and not self._task.done():
+            self._task.cancel()
+            try:
+                await self._task
+            except asyncio.CancelledError:
+                pass
+        self._task = None
+
+    async def _run(self) -> None:
+        try:
+            await asyncio.sleep(self._cut_seconds)
+            if self._stopped or self._is_close_armed():
+                return
+
+            grace_elapsed = 0.0
+            while self._speaking_tracker.is_bot_speaking and grace_elapsed < 1.5:
+                await asyncio.sleep(0.25)
+                grace_elapsed += 0.25
+
+            if self._stopped or self._is_close_armed():
+                return
+
+            logger.info(
+                f"Call reached {self._cut_seconds}s cutoff (max {self._max_seconds}s); closing session."
+            )
+            try:
+                await self._notify_client(
+                    {
+                        "type": "call_ended",
+                        "reason": "time_limit",
+                        "max_seconds": self._cut_seconds,
+                    }
+                )
+            except Exception:
+                pass
+
+            await self._end_session("max_call_duration_reached")
+        except asyncio.CancelledError:
+            pass
