@@ -704,16 +704,17 @@ export function VoiceStudio() {
             <p className="showcase-copy">
               Anu is a real-time AI voice assistant built with FastAPI and Pipecat WebSocket
               pipeline. Using STT and TTS, Groq (openai/gpt-oss-120b), SmartTurn v3 turn detection,
-              detection, and user-only RNNoise cancellation, she handles COD order verification,
-              appointment reminders, and post-service feedback calls. To feel genuinely human and
+              and user-only RNNoise cancellation, she handles COD order verification, appointment
+              reminders, and post-service feedback calls. To feel genuinely human and
               production-safe, she features natural vocal-tract breathing, subtle mid-speech coughs,
               everyday fillers and gentle drags, strict two-step identity guardrails, and end_call
               tool handling within a 60-second session cap.
             </p>
             <p className="showcase-stack">
-              <span className="showcase-stack-label">Voice Stack:</span>{" "}
-              Python · FastAPI · Pipecat · STT/TTS · Groq GPT-OSS · Silero VAD &amp; SmartTurn v3
-              · RNNoise
+              <span className="showcase-stack-label">Why I Built This:</span>{" "}
+              Anu is a short live demo I built to showcase my work — I design and ship end-to-end
+              systems for long AI calls with low latency, natural turn-taking, and a genuinely
+              human feel. If you like my work, feel free to contact me anytime.
             </p>
           </div>
 
