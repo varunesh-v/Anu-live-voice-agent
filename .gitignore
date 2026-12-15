@@ -12,10 +12,9 @@ out/
 .vercel/
 *.tsbuildinfo
 
-# Environment & secrets (keep .env.example tracked)
+# Environment & secrets
 .env
 .env*
-!.env.example
 
 # OS / Editor
 .DS_Store
