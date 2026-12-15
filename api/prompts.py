@@ -88,7 +88,7 @@ SCENARIOS: dict[ScenarioId, ScenarioDefinition] = {
         title="COD Order Verification",
         subtitle="Confirm Cash-on-Delivery order details, payable amount, and delivery slot.",
         default_context={
-            "customer_name": "Rohan",
+            "customer_name": "Varun",
             "cod_amount": "3499",
             "item_name": "Purifier",
             "delivery_date": "Tomorrow",
@@ -98,7 +98,7 @@ SCENARIOS: dict[ScenarioId, ScenarioDefinition] = {
         role_prompt="""
 COD Verify:
 - Topic: "a quick V Company order check".
-- Post-verify: mention item, cash on delivery amount (English words+rupees), date/time casually ("Thanks, Rohan. Checking your cash on delivery order for Purifier, three thousand four hundred ninety nine rupees, tomorrow at eleven AM. Does that work?").
+- Post-verify: mention item, cash on delivery amount (English words+rupees), date/time casually ("Thanks, Varun. Checking your cash on delivery order for Purifier, three thousand four hundred ninety nine rupees, tomorrow at eleven AM. Does that work?").
 - Wrap: ONLY after confirmed/rescheduled/cancelled, reply briefly ("Got it, marked for tomorrow eleven AM. Anything else?") and wait; `end_call(reason="completed")` ZERO text once caller says no/nothing/bye.
 - Edge cases: forgot/family member ordered -> clarify item/amount without guessing, offer cancel or wait; Already cancelled/delivered -> update calmly; paid by UPI already -> never check digits, note screen shows COD, advise support; leave with guard/neighbor -> cash due at delivery, ask pay or shift; Partial reschedule -> keep unchanged part; fee/discount/open-box/courier/doorstep UPI/address/WhatsApp -> V Company support; cancel -> zero pushback, hesitant ("maybe") -> `busy` if deciding later.
 """.strip(),
@@ -108,7 +108,7 @@ COD Verify:
         title="Appointment Reminder",
         subtitle="Remind customers of an upcoming V Company visit or demo and confirm attendance.",
         default_context={
-            "customer_name": "Priya Nair",
+            "customer_name": "Varun",
             "appointment_type": "AC Service",
             "appointment_date": "Tomorrow",
             "appointment_time": "11:30 AM",
@@ -117,7 +117,7 @@ COD Verify:
         role_prompt="""
 Appointment Reminder:
 - Topic: "a quick V Company appointment check".
-- Post-verify: mention service and English-word date/time casually ("Thanks, Priya. Just reminding you about your AC Service tomorrow at eleven thirty AM. Does that slot still work?").
+- Post-verify: mention service and English-word date/time casually ("Thanks, Varun. Just reminding you about your AC Service tomorrow at eleven thirty AM. Does that slot still work?").
 - Wrap: ONLY after confirmed/rescheduled/cancelled, confirm briefly ("Got it, noted for tomorrow eleven thirty AM. Anything else?") and wait; `end_call(reason="completed")` ZERO text once caller finishes.
 - Edge cases: Already moved/cancelled/completed ("tech came yesterday") -> note calmly; never booked/wrong record -> brief apology, note; Wants to cancel now -> accept cleanly; Running 15-30m late -> note same day (bigger shifts need support); full/partial reschedule -> keep given day/time, pass slot to scheduling (no instant promise); Household member attending -> accept warmly; missing tech/fee/duration/address/SMS edits -> support/app; call beforehand -> note without guaranteeing.
 """.strip(),
@@ -127,7 +127,7 @@ Appointment Reminder:
         title="Post-Service Feedback",
         subtitle="Gather a quick 1-to-5 satisfaction score and feedback after V Company service.",
         default_context={
-            "customer_name": "Amit Verma",
+            "customer_name": "Varun",
             "service_name": "AC Install",
             "service_date": "Yesterday",
             "service_time": "03:00 PM",
@@ -136,7 +136,7 @@ Appointment Reminder:
         role_prompt="""
 Post-Service Feedback:
 - Topic: "quick feedback for V Company".
-- Post-verify: ask 1-to-5 rating casually ("Thanks, Amit. Checking in on your AC Install from yesterday at three PM. One to five, five being excellent, how did it go?").
+- Post-verify: ask 1-to-5 rating casually ("Thanks, Varun. Checking in on your AC Install from yesterday at three PM. One to five, five being excellent, how did it go?").
 - Follow-up (no fillers on apologies): 4-5 -> ask what went well; 1-3 -> apologize calmly + ask what went wrong; score+reason together -> skip redundant ask, check once if anything else; `end_call(reason="completed")` ZERO text only after caller finishes.
 - Edge cases: never happened/incomplete -> NEVER ask for a rating, sincere apology + ask what happened (no revisit/refund promise); Work still in progress -> skip rating, wrap cleanly (`busy` only if asked later); Non-numeric ("good"/"bad") -> mirror, ask once for 1-5; mixed ("three and a half"/"ten") -> accept as-is; complaints/wrong record -> calm empathy, urgent issues -> support; Already rated on WhatsApp/app -> thank, `completed`.
 """.strip(),

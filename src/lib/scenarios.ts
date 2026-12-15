@@ -82,7 +82,7 @@ export const VCOMPANY_SCENARIOS: ScenarioConfig[] = [
       "Confirm Cash-on-Delivery items, payable amount, and delivery slot before dispatch.",
     badge: "Order Desk",
     defaultContext: {
-      customer_name: "Rohan",
+      customer_name: "Varun",
       cod_amount: "3499",
       item_name: "Purifier",
       delivery_date: "Tomorrow",
@@ -93,7 +93,7 @@ export const VCOMPANY_SCENARIOS: ScenarioConfig[] = [
         key: "customer_name",
         label: "Customer Name",
         kind: "letters",
-        placeholder: "Rohan",
+        placeholder: "Varun",
         maxLength: MAX_ALPHA_CHARS,
       },
       {
@@ -134,7 +134,7 @@ export const VCOMPANY_SCENARIOS: ScenarioConfig[] = [
       "Remind customers of an upcoming V Company visit or demo and confirm or reschedule the slot.",
     badge: "Scheduling",
     defaultContext: {
-      customer_name: "Priya Nair",
+      customer_name: "Varun",
       appointment_type: "AC Service",
       appointment_date: "Tomorrow",
       appointment_time: "11:30 AM",
@@ -144,7 +144,7 @@ export const VCOMPANY_SCENARIOS: ScenarioConfig[] = [
         key: "customer_name",
         label: "Customer Name",
         kind: "letters",
-        placeholder: "Priya Nair",
+        placeholder: "Varun",
         maxLength: MAX_ALPHA_CHARS,
       },
       {
@@ -177,7 +177,7 @@ export const VCOMPANY_SCENARIOS: ScenarioConfig[] = [
       "Follow up after a completed V Company visit or delivery to collect a 1–5 rating and quick feedback.",
     badge: "Care Desk",
     defaultContext: {
-      customer_name: "Amit Verma",
+      customer_name: "Varun",
       service_name: "AC Install",
       service_date: "Yesterday",
       service_time: "03:00 PM",
@@ -187,7 +187,7 @@ export const VCOMPANY_SCENARIOS: ScenarioConfig[] = [
         key: "customer_name",
         label: "Customer Name",
         kind: "letters",
-        placeholder: "Amit Verma",
+        placeholder: "Varun",
         maxLength: MAX_ALPHA_CHARS,
       },
       {

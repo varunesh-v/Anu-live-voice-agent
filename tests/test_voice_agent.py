@@ -90,6 +90,7 @@ def test_all_three_vcompany_prompts_have_human_rules_and_guardrails():
         assert FIELD_RULES[sid][time_key].kind == "select"
 
     for scenario_id, scenario in SCENARIOS.items():
+        assert scenario.default_context["customer_name"] == "Varun"
         prompt = build_system_prompt(scenario_id)
         assert "{" not in prompt
         assert "}" not in prompt
