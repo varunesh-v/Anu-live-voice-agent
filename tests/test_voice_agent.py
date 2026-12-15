@@ -4,7 +4,9 @@ import random
 import numpy as np
 import pytest
 from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
 
+import api.index as api_index
 from pipecat.frames.frames import (
     EndFrame,
     InputAudioRawFrame,
@@ -32,6 +34,7 @@ from api.bot import (
 )
 from api.human_touch import HumanTouchProcessor, Humanizer, breath_variants, cough_variants
 from api.index import app
+from api.rate_limit import QUOTA_COOKIE_NAME, reset_rate_limiter_for_tests
 from api.processors import (
     CallDurationController,
     ClosingInputGate,
@@ -387,10 +390,12 @@ async def test_call_duration_controller_cuts_at_55s_with_clean_closing():
     assert ended_reasons == ["max_call_duration_reached"]
 
 
-def test_health_endpoint(monkeypatch):
+def test_health_endpoint(monkeypatch, tmp_path):
     monkeypatch.setenv("SARVAM_API_KEY", "test_sarvam")
     monkeypatch.setenv("GROQ_API_KEY", "test_groq")
     monkeypatch.setenv("MAX_CALL_DURATION_SECS", "60")
+    monkeypatch.setenv("DAILY_CALL_LIMIT", "3")
+    reset_rate_limiter_for_tests(state_path=tmp_path / "rl.json")
 
     client = TestClient(app)
     resp = client.get("/api/health")
@@ -400,6 +405,9 @@ def test_health_endpoint(monkeypatch):
     assert data["company"] == "V Company"
     assert data["agent"] == "Anu"
     assert data["maxCallDurationSecs"] == 60
+    assert data["quota"]["limit"] == 3
+    assert data["quota"]["used"] == 0
+    assert data["quota"]["remaining"] == 3
     assert "end_call" in data["models"]["tools"]
     assert len(data["scenarios"]) == 3
 
@@ -565,3 +573,108 @@ async def test_closing_gates_suppress_post_end_call_input_and_llm_chatter():
         isinstance(f, TTSSpeakFrame) and f.text == END_CALL_CLOSINGS["stop"]
         for f in out_collector.frames
     )
+
+
+def test_daily_rate_limit_three_calls_blocks_fourth_and_incognito(monkeypatch, tmp_path):
+    monkeypatch.setenv("SARVAM_API_KEY", "test_sarvam")
+    monkeypatch.setenv("GROQ_API_KEY", "test_groq")
+    monkeypatch.setenv("DAILY_CALL_LIMIT", "3")
+    reset_rate_limiter_for_tests(state_path=tmp_path / "rl.json")
+
+    client = TestClient(app)
+
+    # Foreign origin is blocked before quota or ticket issuance.
+    bad_origin = client.post("/api/call-ticket", headers={"Origin": "https://evil.example"})
+    assert bad_origin.status_code == 403
+
+    # 3 allowed calls per day without sign-in.
+    for idx in range(1, 4):
+        res = client.post("/api/call-ticket")
+        assert res.status_code == 200
+        body = res.json()
+        assert isinstance(body["ticket"], str) and body["ticket"]
+        assert body["quota"]["used"] == idx
+        assert body["quota"]["remaining"] == 3 - idx
+
+    # 4th attempt is blocked with HTTP 429.
+    fourth = client.post("/api/call-ticket")
+    assert fourth.status_code == 429
+    assert fourth.json()["quota"]["remaining"] == 0
+
+    # Incognito / cleared cookies from same IP is still blocked.
+    incognito_client = TestClient(app)
+    incognito_res = incognito_client.post("/api/call-ticket")
+    assert incognito_res.status_code == 429
+    assert incognito_res.json()["quota"]["remaining"] == 0
+
+    # Tampering with quota cookie cannot bypass the server HMAC check or IP cap.
+    incognito_client.cookies.set(QUOTA_COOKIE_NAME, "forged.signature")
+    tampered = incognito_client.post("/api/call-ticket")
+    assert tampered.status_code == 429
+
+    # Missing API keys fails 503 without consuming quota.
+    reset_rate_limiter_for_tests(state_path=tmp_path / "rl2.json")
+    monkeypatch.delenv("SARVAM_API_KEY")
+    missing_keys = client.post("/api/call-ticket")
+    assert missing_keys.status_code == 503
+
+
+def test_websocket_requires_single_use_ticket_and_clamps_duration_and_concurrency(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setenv("SARVAM_API_KEY", "test_sarvam")
+    monkeypatch.setenv("GROQ_API_KEY", "test_groq")
+    monkeypatch.setenv("MAX_CALL_DURATION_SECS", "60")
+    monkeypatch.setenv("DAILY_CALL_LIMIT", "3")
+    reset_rate_limiter_for_tests(state_path=tmp_path / "rl_ws.json")
+
+    captured_configs = []
+    client = TestClient(app)
+
+    async def fake_run_voice_bot(ws, cfg):
+        captured_configs.append(cfg)
+        # While active, concurrent ticket requests from the same caller must be rejected.
+        concurrent = client.post("/api/call-ticket")
+        assert concurrent.status_code == 429
+        assert "already active" in concurrent.json()["detail"].lower()
+        await ws.send_json({"type": "test_ok", "max_secs": cfg.max_duration_secs})
+        await ws.close(code=1000)
+
+    monkeypatch.setattr(api_index, "run_voice_bot", fake_run_voice_bot)
+
+    # Missing ticket must fail immediately without calling run_voice_bot.
+    with pytest.raises(WebSocketDisconnect):
+        with client.websocket_connect("/api/ws"):
+            pass
+    assert not captured_configs
+
+    # Foreign Origin must fail immediately.
+    res = client.post("/api/call-ticket")
+    assert res.status_code == 200
+    ticket = res.json()["ticket"]
+
+    with pytest.raises(WebSocketDisconnect):
+        with client.websocket_connect(
+            f"/api/ws?ticket={ticket}",
+            headers={"Origin": "https://evil.example"},
+        ):
+            pass
+    assert not captured_configs
+
+    # Valid single-use ticket connects and clamps client max_duration_secs=240 down to 60.
+    with client.websocket_connect(f"/api/ws?ticket={ticket}&max_duration_secs=240") as ws:
+        msg = ws.receive_json()
+        assert msg == {"type": "test_ok", "max_secs": 60}
+    assert len(captured_configs) == 1
+    assert captured_configs[0].max_duration_secs == 60
+
+    # Replaying the exact same ticket must fail.
+    with pytest.raises(WebSocketDisconnect):
+        with client.websocket_connect(f"/api/ws?ticket={ticket}"):
+            pass
+    assert len(captured_configs) == 1
+
+    # After active lock is released in finally, caller can still use remaining daily quota (call #2).
+    res2 = client.post("/api/call-ticket")
+    assert res2.status_code == 200
+    assert res2.json()["quota"]["remaining"] == 1

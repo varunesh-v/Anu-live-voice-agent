@@ -398,6 +398,13 @@ textarea {
   flex-wrap: wrap;
 }
 
+.stage-badges {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
 .timer-pill {
   font-size: 13px;
   font-weight: 600;

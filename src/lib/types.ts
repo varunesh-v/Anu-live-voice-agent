@@ -31,10 +31,18 @@ export interface AgentSettings {
   customPrompts: Partial<Record<ScenarioId, string>>;
 }
 
+export interface CallQuota {
+  limit: number;
+  used: number;
+  remaining: number;
+  resetAt: string;
+}
+
 export interface HealthResponse {
   status: "ok" | "missing_keys";
   company: string;
   agent: string;
   keys: { sarvam: boolean; groq: boolean };
   maxCallDurationSecs: number;
+  quota?: CallQuota;
 }

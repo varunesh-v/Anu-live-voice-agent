@@ -11,6 +11,7 @@ import { VCOMPANY_SCENARIOS, getScenarioConfig } from "@/lib/scenarios";
 import {
   AgentSettings,
   CallPhase,
+  CallQuota,
   HealthResponse,
   ScenarioId,
   TranscriptEntry,
@@ -32,18 +33,19 @@ function formatClock(totalSeconds: number): string {
   return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
 }
 
-function resolveHealthUrl(): string {
+function resolveApiUrl(path: string): string {
+  const normalizedPath = path.startsWith("/") ? path : `/${path}`;
   const wsEnv = process.env.NEXT_PUBLIC_WS_URL?.trim();
   if (wsEnv) {
     try {
       const parsed = new URL(wsEnv);
       const httpProtocol = parsed.protocol === "wss:" ? "https:" : "http:";
-      return `${httpProtocol}//${parsed.host}/api/health`;
+      return `${httpProtocol}//${parsed.host}${normalizedPath}`;
     } catch {
-      return "/api/health";
+      return normalizedPath;
     }
   }
-  return "/api/health";
+  return normalizedPath;
 }
 
 function resolveWsEndpoint(params: URLSearchParams): string {
@@ -108,6 +110,8 @@ export function VoiceStudio() {
   const [isMuted, setIsMuted] = useState(false);
   const [audioLevel, setAudioLevel] = useState(0);
   const [remainingSecs, setRemainingSecs] = useState(60);
+  const [quota, setQuota] = useState<CallQuota | null>(null);
+  const [isStarting, setIsStarting] = useState(false);
   const [transcripts, setTranscripts] = useState<TranscriptEntry[]>([]);
   const [errorText, setErrorText] = useState<string | null>(null);
 
@@ -117,6 +121,7 @@ export function VoiceStudio() {
   const phaseRef = useRef<CallPhase>("idle");
   const activeSpeakerRef = useRef<ActiveSpeaker>("idle");
   const isMutedRef = useRef<boolean>(false);
+  const isStartingRef = useRef<boolean>(false);
 
   useEffect(() => {
     phaseRef.current = phase;
@@ -124,13 +129,16 @@ export function VoiceStudio() {
 
   useEffect(() => {
     let cancelled = false;
-    fetch(resolveHealthUrl())
+    fetch(resolveApiUrl("/api/health"), { credentials: "include" })
       .then((res) => res.json())
       .then((data: HealthResponse) => {
         if (cancelled) return;
         if (typeof data.maxCallDurationSecs === "number") {
           setSettings((prev) => ({ ...prev, maxDurationSecs: data.maxCallDurationSecs }));
           setRemainingSecs(data.maxCallDurationSecs);
+        }
+        if (data.quota) {
+          setQuota(data.quota);
         }
       })
       .catch(() => {
@@ -307,8 +315,17 @@ export function VoiceStudio() {
     phase === "speaking" ||
     phase === "wrapping_up";
 
+  const isLimitReached = quota !== null && quota.remaining <= 0;
+
   const handleStartCall = async () => {
-    if (isCallActive) return;
+    if (isCallActive || isStartingRef.current) return;
+    if (isLimitReached) {
+      setErrorText("Daily limit reached (3 calls/day without sign-in). Resets after midnight IST.");
+      return;
+    }
+
+    isStartingRef.current = true;
+    setIsStarting(true);
     setErrorText(null);
     setTranscripts([]);
     isMutedRef.current = false;
@@ -322,21 +339,6 @@ export function VoiceStudio() {
     try {
       applyWebRtcMicPatch();
 
-      const scenarioContext = contextsByScenario[selectedScenario] ?? {};
-      const customPrompt = settings.customPrompts[selectedScenario]?.trim();
-      const params = new URLSearchParams({
-        scenario: selectedScenario,
-        llm_model: settings.llmModel,
-        reasoning_effort: settings.reasoningEffort,
-        noise_filter: String(settings.noiseFilter),
-        max_duration_secs: String(settings.maxDurationSecs),
-        context_b64: toBase64Url(JSON.stringify(scenarioContext)),
-      });
-      if (customPrompt) {
-        params.set("custom_prompt_b64", toBase64Url(customPrompt));
-      }
-
-      const wsUrl = resolveWsEndpoint(params);
       const transport = new WebSocketTransport({
         serializer: new ProtobufFrameSerializer(),
         recorderSampleRate: 16000,
@@ -509,12 +511,58 @@ export function VoiceStudio() {
 
       clientRef.current = client;
       await client.initDevices();
+
+      const ticketRes = await fetch(resolveApiUrl("/api/call-ticket"), {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+      });
+      const ticketData = (await ticketRes.json().catch(() => null)) as {
+        ticket?: string;
+        detail?: string;
+        quota?: CallQuota;
+      } | null;
+      if (ticketData?.quota) {
+        setQuota(ticketData.quota);
+      }
+      if (!ticketRes.ok || !ticketData?.ticket) {
+        const msg =
+          ticketData?.detail ||
+          (ticketRes.status === 429
+            ? "Daily limit reached (3 calls/day without sign-in)."
+            : "Could not authorize call session.");
+        phaseRef.current = "error";
+        setErrorText(msg);
+        setPhase("error");
+        await cleanupCall();
+        return;
+      }
+
+      const scenarioContext = contextsByScenario[selectedScenario] ?? {};
+      const customPrompt = settings.customPrompts[selectedScenario]?.trim();
+      const params = new URLSearchParams({
+        scenario: selectedScenario,
+        llm_model: settings.llmModel,
+        reasoning_effort: settings.reasoningEffort,
+        noise_filter: String(settings.noiseFilter),
+        max_duration_secs: String(settings.maxDurationSecs),
+        context_b64: toBase64Url(JSON.stringify(scenarioContext)),
+        ticket: ticketData.ticket,
+      });
+      if (customPrompt) {
+        params.set("custom_prompt_b64", toBase64Url(customPrompt));
+      }
+
+      const wsUrl = resolveWsEndpoint(params);
       await client.connect({ wsUrl });
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Could not start call with Anu.";
       setErrorText(msg);
       setPhase("error");
       await cleanupCall();
+    } finally {
+      isStartingRef.current = false;
+      setIsStarting(false);
     }
   };
 
@@ -574,11 +622,22 @@ export function VoiceStudio() {
                 Anu greets you first when the call connects
               </p>
             </div>
-            <div
-              className="timer-pill tabular"
-              data-warning={remainingSecs <= 5 && isCallActive}
-            >
-              {formatClock(remainingSecs)}
+            <div className="stage-badges">
+              {quota && (
+                <div
+                  className="timer-pill tabular"
+                  data-warning={quota.remaining <= 0}
+                  title="Free demo calls remaining today without sign-in"
+                >
+                  {quota.remaining}/{quota.limit} left today
+                </div>
+              )}
+              <div
+                className="timer-pill tabular"
+                data-warning={remainingSecs <= 5 && isCallActive}
+              >
+                {formatClock(remainingSecs)}
+              </div>
             </div>
           </div>
 
@@ -596,9 +655,10 @@ export function VoiceStudio() {
                 type="button"
                 className="btn-call-primary"
                 onClick={handleStartCall}
+                disabled={isStarting || isLimitReached}
               >
                 <Phone size={16} aria-hidden="true" />
-                Call Anu
+                {isLimitReached ? "Daily Limit Reached" : "Call Anu"}
               </button>
             ) : (
               <>
