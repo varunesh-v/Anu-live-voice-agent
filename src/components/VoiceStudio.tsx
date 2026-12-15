@@ -117,7 +117,6 @@ export function VoiceStudio() {
   const phaseRef = useRef<CallPhase>("idle");
   const activeSpeakerRef = useRef<ActiveSpeaker>("idle");
   const isMutedRef = useRef<boolean>(false);
-  const userSpeechHoldUntilRef = useRef<number>(0);
 
   useEffect(() => {
     phaseRef.current = phase;
@@ -196,7 +195,7 @@ export function VoiceStudio() {
         const elapsed = Math.floor((Date.now() - startedAt) / 1000);
         const left = Math.max(0, limitSecs - elapsed);
         setRemainingSecs(left);
-        if (left <= 15 && left > 0 && phaseRef.current !== "wrapping_up") {
+        if (left <= 5 && left > 0 && phaseRef.current !== "wrapping_up") {
           setPhase("wrapping_up");
         }
         if (left === 0) {
@@ -258,6 +257,10 @@ export function VoiceStudio() {
           return updated;
         }
       }
+      const last = prev[prev.length - 1];
+      if (last && last.speaker === "anu" && last.text === trimmed) {
+        return prev;
+      }
       return [
         ...prev,
         {
@@ -280,7 +283,6 @@ export function VoiceStudio() {
     setIsMuted(false);
     activeSpeakerRef.current = "idle";
     setActiveSpeaker("idle");
-    userSpeechHoldUntilRef.current = 0;
     const active = clientRef.current;
     clientRef.current = null;
     if (active) {
@@ -313,7 +315,6 @@ export function VoiceStudio() {
     setIsMuted(false);
     activeSpeakerRef.current = "idle";
     setActiveSpeaker("idle");
-    userSpeechHoldUntilRef.current = 0;
     phaseRef.current = "connecting";
     setPhase("connecting");
     setRemainingSecs(settings.maxDurationSecs);
@@ -356,6 +357,7 @@ export function VoiceStudio() {
             startCountdown(settings.maxDurationSecs);
           },
           onVadUserStartedSpeaking: () => {
+            if (isMutedRef.current) return;
             activeSpeakerRef.current = "user";
             setActiveSpeaker("user");
             if (phaseRef.current !== "wrapping_up") {
@@ -364,6 +366,7 @@ export function VoiceStudio() {
             }
           },
           onUserStartedSpeaking: () => {
+            if (isMutedRef.current) return;
             activeSpeakerRef.current = "user";
             setActiveSpeaker("user");
             if (phaseRef.current !== "wrapping_up") {
@@ -372,23 +375,25 @@ export function VoiceStudio() {
             }
           },
           onVadUserStoppedSpeaking: () => {
-            if (
-              activeSpeakerRef.current === "user" &&
-              performance.now() >= userSpeechHoldUntilRef.current
-            ) {
+            if (activeSpeakerRef.current === "user") {
               activeSpeakerRef.current = "idle";
               setActiveSpeaker("idle");
+              setAudioLevel(0);
             }
           },
           onUserStoppedSpeaking: () => {
             if (activeSpeakerRef.current === "user") {
               activeSpeakerRef.current = "idle";
               setActiveSpeaker("idle");
+              setAudioLevel(0);
             }
           },
           onBotInterrupted: () => {
-            activeSpeakerRef.current = "user";
-            setActiveSpeaker("user");
+            if (activeSpeakerRef.current === "anu") {
+              activeSpeakerRef.current = "idle";
+              setActiveSpeaker("idle");
+              setAudioLevel(0);
+            }
             if (phaseRef.current !== "wrapping_up") {
               phaseRef.current = "listening";
               setPhase("listening");
@@ -398,6 +403,7 @@ export function VoiceStudio() {
             if (activeSpeakerRef.current !== "user") {
               activeSpeakerRef.current = "idle";
               setActiveSpeaker("idle");
+              setAudioLevel(0);
             }
             if (phaseRef.current !== "wrapping_up") {
               phaseRef.current = "thinking";
@@ -416,6 +422,7 @@ export function VoiceStudio() {
             if (activeSpeakerRef.current === "anu") {
               activeSpeakerRef.current = "idle";
               setActiveSpeaker("idle");
+              setAudioLevel(0);
             }
             if (phaseRef.current !== "wrapping_up" && phaseRef.current !== "ended") {
               phaseRef.current = "listening";
@@ -424,14 +431,9 @@ export function VoiceStudio() {
           },
           onClientUserAudioLevel: (level: number) => {
             if (isMutedRef.current) return;
-            if (level > 0.065) {
-              userSpeechHoldUntilRef.current = performance.now() + 360;
-              if (activeSpeakerRef.current !== "user") {
-                activeSpeakerRef.current = "user";
-                setActiveSpeaker("user");
-              }
-              setAudioLevel(level);
-            } else if (activeSpeakerRef.current === "user") {
+            // Drive level only when server VAD confirmed user speech so speaker bleed
+            // while Anu talks cannot flip the orb to user-gold.
+            if (activeSpeakerRef.current === "user") {
               setAudioLevel(level);
             }
           },
@@ -479,8 +481,12 @@ export function VoiceStudio() {
             stopCountdown();
             restoreAudioConstraintsPatch();
             setAudioLevel(0);
+            isMutedRef.current = false;
             setIsMuted(false);
+            activeSpeakerRef.current = "idle";
+            setActiveSpeaker("idle");
             clientRef.current = null;
+            phaseRef.current = phaseRef.current === "error" ? "error" : "ended";
             setPhase((prev) => (prev === "error" ? "error" : "ended"));
           },
           onError: (err) => {
@@ -570,7 +576,7 @@ export function VoiceStudio() {
             </div>
             <div
               className="timer-pill tabular"
-              data-warning={remainingSecs <= 15 && isCallActive}
+              data-warning={remainingSecs <= 5 && isCallActive}
             >
               {formatClock(remainingSecs)}
             </div>
@@ -636,19 +642,18 @@ export function VoiceStudio() {
           <div className="showcase-main">
             <h2 className="section-heading">About Anu</h2>
             <p className="showcase-copy">
-              Anu, a real-time multilingual AI voice assistant for V Company powered by a FastAPI
-              and Pipecat WebSocket pipeline. Using Sarvam (saaras:v4 STT and bulbul:v4-flash TTS),
-              Groq (openai/gpt-oss-120b), SmartTurn v3 turn detection, and user-only RNNoise
-              cancellation, she handles COD order verification, appointment reminders, and
-              post-service feedback calls. To feel genuinely human and production-safe, she
-              features natural vocal-tract breathing, subtle mid-speech coughs, everyday fillers and
-              gentle drags, strict two-step identity guardrails, and end_call tool handling within a
-              60-second session cap.
+              Anu is a real-time AI voice assistant built with FastAPI and Pipecat WebSocket
+              pipeline. Using STT and TTS, Groq (openai/gpt-oss-120b), SmartTurn v3 turn detection,
+              detection, and user-only RNNoise cancellation, she handles COD order verification,
+              appointment reminders, and post-service feedback calls. To feel genuinely human and
+              production-safe, she features natural vocal-tract breathing, subtle mid-speech coughs,
+              everyday fillers and gentle drags, strict two-step identity guardrails, and end_call
+              tool handling within a 60-second session cap.
             </p>
             <p className="showcase-stack">
               <span className="showcase-stack-label">Voice Stack:</span>{" "}
-              Python · FastAPI · Pipecat · Sarvam STT/TTS · Groq GPT-OSS · Silero VAD &amp;
-              SmartTurn v3 · RNNoise
+              Python · FastAPI · Pipecat · STT/TTS · Groq GPT-OSS · Silero VAD &amp; SmartTurn v3
+              · RNNoise
             </p>
           </div>
 

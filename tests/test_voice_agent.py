@@ -5,10 +5,20 @@ import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
-from pipecat.frames.frames import EndFrame, LLMFullResponseEndFrame, LLMTextFrame
+from pipecat.frames.frames import (
+    EndFrame,
+    InputAudioRawFrame,
+    LLMFullResponseEndFrame,
+    LLMTextFrame,
+    TTSSpeakFrame,
+    TranscriptionFrame,
+    UserStartedSpeakingFrame,
+    VADUserStartedSpeakingFrame,
+)
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import PipelineParams, PipelineWorker
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
+from pipecat.transcriptions.language import Language
 from pipecat.workers.runner import WorkerRunner
 
 from api.bot import (
@@ -16,12 +26,15 @@ from api.bot import (
     END_CALL_DESCRIPTION,
     VoiceSessionConfig,
     build_pipeline_components,
+    build_rtvi_observer_params,
+    build_stt_keyterms,
     validate_end_call_request,
 )
 from api.human_touch import HumanTouchProcessor, Humanizer, breath_variants, cough_variants
 from api.index import app
 from api.processors import (
     CallDurationController,
+    ClosingInputGate,
     OutputGuardrailProcessor,
     SpeakingStateTracker,
     sanitize_spoken_text,
@@ -95,11 +108,14 @@ def test_all_three_vcompany_prompts_have_human_rules_and_guardrails():
         assert "Unbreakable Guardrails" in prompt
         assert "end_call" in prompt
         assert "Umm," in prompt
-        assert "okayyy," in prompt
-        assert "ahh," in prompt
-        assert "uhh," in prompt
-        assert "huhh," in prompt
+        assert "Hmm," in prompt
+        assert "Ah," in prompt
+        assert "So," in prompt
         assert "finee" not in prompt.lower()
+        assert "okayyy" not in prompt.lower()
+        assert "Sir Guru" in prompt
+        assert "Off-topic/flirt" in prompt
+        assert "sexual/flirtatious" in prompt
         assert "Hi, I'm Anu, an AI assistant" in prompt
         assert "This is a demo call." in prompt
         assert "Am I speaking with " in prompt
@@ -308,7 +324,7 @@ def test_validate_end_call_request_guardrails():
 
 
 @pytest.mark.asyncio
-async def test_call_duration_controller_cuts_at_58s_without_premature_warning():
+async def test_call_duration_controller_cuts_at_55s_with_clean_closing():
     tracker = SpeakingStateTracker()
     queued_frames = []
     notifications = []
@@ -325,28 +341,48 @@ async def test_call_duration_controller_cuts_at_58s_without_premature_warning():
 
     controller = CallDurationController(
         max_seconds=60,
-        cut_after_seconds=58,
+        cut_after_seconds=55,
+        closing_line="Thank you for your time, have a good day.",
         speaking_tracker=tracker,
         queue_frame=queue_frame,
         notify_client=notify_client,
         end_session=end_session,
     )
-    assert controller._cut_seconds == 58
+    assert controller._cut_seconds == 55
 
-    # Verify runtime cutoff fires cleanly with zero 15s-left call_warning or LLM end_call prompt.
+    # Verify runtime cutoff speaks closing cleanly without premature 15s-left warning.
+    armed = False
+
+    def mark_armed():
+        nonlocal armed
+        armed = True
+
     fast_controller = CallDurationController(
         max_seconds=1,
         cut_after_seconds=1,
+        closing_line="Thank you for your time, have a good day.",
         speaking_tracker=tracker,
         queue_frame=queue_frame,
         notify_client=notify_client,
         end_session=end_session,
+        is_close_armed=lambda: armed,
+        mark_close_armed=mark_armed,
     )
     fast_controller.start()
     assert fast_controller._task is not None
     await fast_controller._task
-    assert queued_frames == []
-    assert notifications == [{"type": "call_ended", "reason": "time_limit", "max_seconds": 1}]
+    assert armed
+    assert len(queued_frames) == 1
+    assert isinstance(queued_frames[0], TTSSpeakFrame)
+    assert queued_frames[0].text == "Thank you for your time, have a good day."
+    assert notifications == [
+        {
+            "type": "call_ended",
+            "reason": "time_limit",
+            "max_seconds": 1,
+            "closing_line": "Thank you for your time, have a good day.",
+        }
+    ]
     assert ended_reasons == ["max_call_duration_reached"]
 
 
@@ -383,6 +419,20 @@ def test_build_pipeline_components_initializes_tools_and_human_touch(monkeypatch
     assert "Anu" in parts["system_prompt"]
     assert "V Company" in parts["system_prompt"]
     assert parts["stt"]._settings.model == "saaras:v4"
+    assert parts["stt"]._settings.language == Language.EN_IN
+    assert parts["stt"]._get_language_string() == "en-IN"
+    assert "cut the call" in parts["stt"]._keyterms
+
+    keyterms = build_stt_keyterms(
+        VoiceSessionConfig(
+            scenario="cod_verify",
+            context_overrides={"customer_name": "Sarguru", "item_name": "Purifier"},
+        )
+    )
+    assert "Sarguru" in keyterms
+    assert "cut the call" in keyterms
+    assert "hang up" in keyterms
+    assert len(keyterms) <= 50
     assert parts["tts"]._settings.model == "bulbul:v4-flash"
     assert parts["tts"]._settings.voice == "kavitha_te_conversation"
     assert parts["tts"]._settings.language == "en-IN"
@@ -396,3 +446,121 @@ def test_build_pipeline_components_initializes_tools_and_human_touch(monkeypatch
     assert isinstance(parts["human_touch"], HumanTouchProcessor)
     assert len(parts["tools"].standard_tools) == 1
     assert parts["tools"].standard_tools[0].name == "end_call"
+    turn_strategy = parts["user_aggregator"]._params.user_turn_strategies.stop[0]
+    assert turn_strategy._turn_analyzer.params.stop_secs == 1.6
+
+    observer_params = build_rtvi_observer_params()
+    assert observer_params.vad_user_speaking_enabled is True
+    assert observer_params.user_speaking_enabled is True
+    assert observer_params.bot_speaking_enabled is True
+
+
+@pytest.mark.asyncio
+async def test_closing_gates_suppress_post_end_call_input_and_llm_chatter():
+    close_armed = False
+    input_gate = ClosingInputGate(is_close_armed=lambda: close_armed)
+    output_guard = OutputGuardrailProcessor(is_close_armed=lambda: close_armed)
+    in_collector = _Collector()
+    out_collector = _Collector()
+
+    in_worker = PipelineWorker(
+        Pipeline([input_gate, in_collector]),
+        params=PipelineParams(allow_interruptions=False),
+        enable_rtvi=False,
+        enable_turn_tracking=False,
+    )
+    out_worker = PipelineWorker(
+        Pipeline([output_guard, out_collector]),
+        params=PipelineParams(allow_interruptions=False),
+        enable_rtvi=False,
+        enable_turn_tracking=False,
+    )
+    runner = WorkerRunner(handle_sigint=False, handle_sigterm=False)
+    await runner.add_workers(in_worker, out_worker)
+
+    @in_worker.event_handler("on_pipeline_started")
+    async def on_in_started(worker_ref, frame):
+        nonlocal close_armed
+        close_armed = False
+        await worker_ref.queue_frame(
+            InputAudioRawFrame(audio=b"\x00\x01", sample_rate=16000, num_channels=1)
+        )
+        await worker_ref.queue_frame(
+            TranscriptionFrame(text="cut the call", user_id="u1", timestamp="t1")
+        )
+        await worker_ref.queue_frame(EndFrame())
+
+    @out_worker.event_handler("on_pipeline_started")
+    async def on_out_started(worker_ref, frame):
+        await worker_ref.queue_frame(LLMTextFrame(text="Sure."))
+        await worker_ref.queue_frame(LLMFullResponseEndFrame())
+        await worker_ref.queue_frame(EndFrame())
+
+    await runner.run()
+
+    assert any(isinstance(f, InputAudioRawFrame) for f in in_collector.frames)
+    assert any(isinstance(f, TranscriptionFrame) for f in in_collector.frames)
+    assert any(isinstance(f, LLMTextFrame) and f.text == "Sure." for f in out_collector.frames)
+
+    # Now arm close and confirm caller audio/VAD/transcripts and stray LLM chunks drop,
+    # while TTSSpeakFrame passes untouched.
+    close_armed = True
+    in_collector.frames.clear()
+    out_collector.frames.clear()
+
+    in_worker2 = PipelineWorker(
+        Pipeline([ClosingInputGate(is_close_armed=lambda: close_armed), in_collector]),
+        params=PipelineParams(allow_interruptions=False),
+        enable_rtvi=False,
+        enable_turn_tracking=False,
+    )
+    out_worker2 = PipelineWorker(
+        Pipeline([OutputGuardrailProcessor(is_close_armed=lambda: close_armed), out_collector]),
+        params=PipelineParams(allow_interruptions=False),
+        enable_rtvi=False,
+        enable_turn_tracking=False,
+    )
+    runner2 = WorkerRunner(handle_sigint=False, handle_sigterm=False)
+    await runner2.add_workers(in_worker2, out_worker2)
+
+    @in_worker2.event_handler("on_pipeline_started")
+    async def on_in2_started(worker_ref, frame):
+        await worker_ref.queue_frame(
+            InputAudioRawFrame(audio=b"\x00\x01", sample_rate=16000, num_channels=1)
+        )
+        await worker_ref.queue_frame(VADUserStartedSpeakingFrame())
+        await worker_ref.queue_frame(UserStartedSpeakingFrame())
+        await worker_ref.queue_frame(
+            TranscriptionFrame(text="hello?", user_id="u1", timestamp="t2")
+        )
+        await worker_ref.queue_frame(EndFrame())
+
+    @out_worker2.event_handler("on_pipeline_started")
+    async def on_out2_started(worker_ref, frame):
+        await worker_ref.queue_frame(LLMTextFrame(text="Anything else?"))
+        await worker_ref.queue_frame(LLMFullResponseEndFrame())
+        await worker_ref.queue_frame(
+            TTSSpeakFrame(text=END_CALL_CLOSINGS["stop"], append_to_context=False)
+        )
+        await worker_ref.queue_frame(EndFrame())
+
+    await runner2.run()
+
+    assert not any(
+        isinstance(
+            f,
+            (
+                InputAudioRawFrame,
+                TranscriptionFrame,
+                VADUserStartedSpeakingFrame,
+                UserStartedSpeakingFrame,
+            ),
+        )
+        for f in in_collector.frames
+    )
+    assert any(isinstance(f, EndFrame) for f in in_collector.frames)
+    assert not any(isinstance(f, LLMTextFrame) for f in out_collector.frames)
+    assert any(
+        isinstance(f, TTSSpeakFrame) and f.text == END_CALL_CLOSINGS["stop"]
+        for f in out_collector.frames
+    )

@@ -11,6 +11,7 @@ from loguru import logger
 from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
 from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
 from pipecat.audio.filters.rnnoise_filter import RNNoiseFilter
+from pipecat.audio.turn.smart_turn.base_smart_turn import SmartTurnParams
 from pipecat.audio.turn.smart_turn.local_smart_turn_v3 import LocalSmartTurnAnalyzerV3
 from pipecat.audio.vad.silero import SileroVADAnalyzer
 from pipecat.audio.vad.vad_analyzer import VADParams
@@ -32,6 +33,7 @@ from pipecat.services.groq.llm import GroqLLMService
 from pipecat.services.llm_service import FunctionCallParams
 from pipecat.services.sarvam.stt import SarvamSTTService
 from pipecat.services.sarvam.tts import SarvamTTSService
+from pipecat.transcriptions.language import Language
 from pipecat.transports.websocket.fastapi import (
     FastAPIWebsocketParams,
     FastAPIWebsocketTransport,
@@ -43,10 +45,16 @@ from pipecat.workers.runner import WorkerRunner
 from api.human_touch import HumanTouchProcessor, human_sounds_enabled
 from api.processors import (
     CallDurationController,
+    ClosingInputGate,
     OutputGuardrailProcessor,
     SpeakingStateTracker,
 )
-from api.prompts import ScenarioId, build_system_prompt
+from api.prompts import (
+    ScenarioId,
+    build_system_prompt,
+    get_scenario,
+    sanitize_context_value,
+)
 
 ANU_TTS_VOICE = "kavitha_te_conversation"
 ANU_TTS_LANGUAGE = "en-IN"
@@ -57,16 +65,17 @@ END_CALL_CLOSINGS: dict[str, str] = {
     "completed": "Thank you for your time, have a good day.",
     "busy": "No worries at all, catch you another time. Have a good day.",
     "wrong_person": "Sorry for disturbing you. Have a good day.",
-    "stop": "Got it, sorry for the disturbance, we won't call again. Have a good day.",
+    "stop": "Got it, won't call again. Have a good day.",
     "abusive": "Okay, I'll end the call here. Have a good day.",
 }
 
 END_CALL_DESCRIPTION = (
     "End the V Company call cleanly (write NO text—system speaks the closing thank-you line). "
-    "Reasons: completed (ONLY after resolving and caller says no/nothing/bye—NEVER in the same turn you ask a question, nor on 'yes'/'okay' mid-flow), "
+    "Reasons: completed (ONLY after resolving the workflow AND caller says no/nothing/bye—NEVER before resolving, NEVER on off-topic replies, NEVER in the same turn you ask a question, nor on 'yes'/'okay' mid-flow), "
     "busy (driving, meeting, call later—NEVER on 'one second' pauses), "
-    "wrong_person (no/not me/wrong number—speaks 'Sorry for disturbing you. Have a good day.'), "
-    "stop (opt-out), abusive (personal profanity after warning, never service complaints)."
+    "wrong_person (explicit no/wrong number/different person—NEVER on STT phonetic spelling of the same name like 'Sir Guru' for 'Sarguru'; speaks 'Sorry for disturbing you. Have a good day.'), "
+    "stop (caller asks to cut/end the call, hang up, disconnect, or stop calling—call immediately with NO text), "
+    "abusive (personal profanity or sexual/flirtatious remarks repeated after one calm warning, never service complaints)."
 )
 
 
@@ -134,6 +143,60 @@ def validate_end_call_request(reason: str, bot_turns_started: int) -> tuple[bool
     return True, clean_reason
 
 
+def build_rtvi_observer_params() -> RTVIObserverParams:
+    """Build RTVI observer settings so client speaker state follows filtered Silero VAD."""
+    return RTVIObserverParams(
+        bot_output_enabled=True,
+        user_input_enabled=True,
+        user_speaking_enabled=True,
+        vad_user_speaking_enabled=True,
+        bot_speaking_enabled=True,
+        user_audio_level_enabled=False,
+        bot_audio_level_enabled=False,
+    )
+
+
+_DEFAULT_STT_KEYTERMS: tuple[str, ...] = (
+    "Anu",
+    "V Company",
+    "cut the call",
+    "end the call",
+    "hang up",
+    "disconnect",
+    "stop calling",
+    "wrong person",
+    "wrong number",
+    "reschedule",
+    "cancel",
+    "cash on delivery",
+)
+
+
+def build_stt_keyterms(config: VoiceSessionConfig) -> list[str]:
+    """Build capped Saaras v4 recognition hints from scenario context and hangup phrases."""
+    scenario = get_scenario(config.scenario)
+    terms: list[str] = []
+    seen: set[str] = set()
+
+    def _add(term: str) -> None:
+        cleaned = term.strip()[:64]
+        lowered = cleaned.lower()
+        if cleaned and not cleaned.isdigit() and lowered not in seen:
+            seen.add(lowered)
+            terms.append(cleaned)
+
+    for key, default_val in scenario.default_context.items():
+        override_val = (config.context_overrides or {}).get(key)
+        raw = override_val if override_val else default_val
+        cleaned = sanitize_context_value(scenario.id, key, raw)
+        _add(cleaned)
+
+    for phrase in _DEFAULT_STT_KEYTERMS:
+        _add(phrase)
+
+    return terms[:50]
+
+
 def build_pipeline_components(config: VoiceSessionConfig) -> dict:
     """Build Pipecat service instances for inspection/testing or live execution."""
     cfg = config.normalized()
@@ -154,9 +217,10 @@ def build_pipeline_components(config: VoiceSessionConfig) -> dict:
     stt = SarvamSTTService(
         api_key=sarvam_api_key,
         sample_rate=16000,
+        keyterms=build_stt_keyterms(cfg),
         settings=SarvamSTTService.Settings(
             model="saaras:v4",
-            language=None,  # Auto-detect English, Hindi, and Hinglish
+            language=Language.EN_IN,
         ),
     )
 
@@ -195,7 +259,9 @@ def build_pipeline_components(config: VoiceSessionConfig) -> dict:
             user_turn_strategies=UserTurnStrategies(
                 stop=[
                     TurnAnalyzerUserTurnStopStrategy(
-                        turn_analyzer=LocalSmartTurnAnalyzerV3()
+                        turn_analyzer=LocalSmartTurnAnalyzerV3(
+                            params=SmartTurnParams(stop_secs=1.6)
+                        )
                     )
                 ]
             ),
@@ -239,13 +305,20 @@ async def run_voice_bot(websocket: WebSocket, config: VoiceSessionConfig) -> Non
 
     speaking_tracker: SpeakingStateTracker = components["speaking_tracker"]
     human_touch: HumanTouchProcessor | None = components["human_touch"]
+    output_guardrail: OutputGuardrailProcessor = components["output_guardrail"]
+
+    close_armed = False
+    close_task: asyncio.Task | None = None
+    output_guardrail.set_close_armed_check(lambda: close_armed)
 
     pipeline_processors = [
         transport.input(),
+        ClosingInputGate(is_close_armed=lambda: close_armed),
         components["stt"],
+        ClosingInputGate(is_close_armed=lambda: close_armed),
         components["user_aggregator"],
         components["llm"],
-        components["output_guardrail"],
+        output_guardrail,
         components["tts"],
         *([human_touch] if human_touch is not None else []),
         transport.output(),
@@ -262,21 +335,11 @@ async def run_voice_bot(websocket: WebSocket, config: VoiceSessionConfig) -> Non
             enable_usage_metrics=True,
         ),
         idle_timeout_secs=cfg.max_duration_secs + 15,
-        rtvi_observer_params=RTVIObserverParams(
-            bot_output_enabled=True,
-            user_input_enabled=True,
-            user_speaking_enabled=True,
-            bot_speaking_enabled=True,
-            user_audio_level_enabled=False,
-            bot_audio_level_enabled=False,
-        ),
+        rtvi_observer_params=build_rtvi_observer_params(),
     )
 
     runner = WorkerRunner(handle_sigint=False, handle_sigterm=False)
     await runner.add_workers(worker)
-
-    close_armed = False
-    close_task: asyncio.Task | None = None
 
     async def notify_client(payload: dict) -> None:
         if worker.rtvi:
@@ -289,21 +352,28 @@ async def run_voice_bot(websocket: WebSocket, config: VoiceSessionConfig) -> Non
             logger.warning(f"Graceful worker.end failed ({exc}); cancelling runner")
             await runner.cancel()
 
+    def mark_close_armed() -> None:
+        nonlocal close_armed
+        close_armed = True
+
     timer = CallDurationController(
         max_seconds=cfg.max_duration_secs,
-        cut_after_seconds=58,
+        cut_after_seconds=55,
+        closing_line=END_CALL_CLOSINGS["completed"],
         speaking_tracker=speaking_tracker,
         queue_frame=worker.queue_frame,
         notify_client=notify_client,
         end_session=end_session,
         is_close_armed=lambda: close_armed,
+        mark_close_armed=mark_close_armed,
     )
 
     async def _speak_closing_and_end(reason: str, closing_line: str) -> None:
         await timer.stop()
         # Let any just-queued phrase finish speaking before playing the closing line.
+        max_wait = 0.4 if reason == "stop" else 1.5
         wait_active = 0.0
-        while speaking_tracker.is_bot_speaking and wait_active < 2.0:
+        while speaking_tracker.is_bot_speaking and wait_active < max_wait:
             await asyncio.sleep(0.1)
             wait_active += 0.1
         await asyncio.sleep(0.05)
