@@ -1,5 +1,5 @@
 [project]
-name = "v-company-anu-voice-agent"
+name = "anu-live-voice-agent"
 version = "0.1.0"
 description = "Anu - V Company multilingual voice agent powered by Pipecat, Sarvam, Groq GPT-OSS, SmartTurn v3, and RNNoise"
 requires-python = ">=3.12,<3.13"
