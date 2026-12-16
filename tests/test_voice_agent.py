@@ -141,6 +141,8 @@ def test_all_three_vcompany_prompts_have_human_rules_and_guardrails():
 def test_scenario_specific_edge_cases_and_turn2_continuity():
     cod = SCENARIOS["cod_verify"]
     assert "calling from V Company" not in cod.opening_summary_template
+    assert "you will be receiving it " in cod.role_prompt
+    assert "different time" in cod.role_prompt
     assert "family member ordered" in cod.role_prompt
     assert "paid by UPI already" in cod.role_prompt
     assert "guard/neighbor" in cod.role_prompt
