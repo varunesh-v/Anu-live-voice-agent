@@ -13,6 +13,7 @@ from pipecat.frames.frames import (
     InputAudioRawFrame,
     InterimTranscriptionFrame,
     LLMFullResponseEndFrame,
+    LLMFullResponseStartFrame,
     LLMTextFrame,
     TTSSpeakFrame,
     TranscriptionFrame,
@@ -51,7 +52,12 @@ class OutputGuardrailProcessor(FrameProcessor):
         super().__init__(**kwargs)
         self._in_think = False
         self._tag_buffer = ""
+        self._turn_text_parts: list[str] = []
         self._is_close_armed = is_close_armed or (lambda: False)
+
+    def current_turn_asked_question(self) -> bool:
+        """Return whether the current/latest streamed LLM turn spoke a question."""
+        return "?" in "".join(self._turn_text_parts)
 
     def set_close_armed_check(self, is_close_armed: Callable[[], bool]) -> None:
         """Register predicate suppressing trailing LLM text once call close is armed."""
@@ -60,13 +66,20 @@ class OutputGuardrailProcessor(FrameProcessor):
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         await super().process_frame(frame, direction)
 
+        if isinstance(frame, LLMFullResponseStartFrame) and direction == FrameDirection.DOWNSTREAM:
+            self._turn_text_parts.clear()
+            await self.push_frame(frame, direction)
+            return
+
         if isinstance(frame, LLMTextFrame) and direction == FrameDirection.DOWNSTREAM:
             if self._is_close_armed():
                 self._tag_buffer = ""
                 self._in_think = False
+                self._turn_text_parts.clear()
                 return
             cleaned = self._filter_chunk(frame.text)
             if cleaned:
+                self._turn_text_parts.append(cleaned)
                 await self.push_frame(LLMTextFrame(text=cleaned), direction)
             return
 
@@ -74,10 +87,12 @@ class OutputGuardrailProcessor(FrameProcessor):
             if self._is_close_armed():
                 self._tag_buffer = ""
                 self._in_think = False
+                self._turn_text_parts.clear()
                 await self.push_frame(frame, direction)
                 return
             tail = self._flush_tail()
             if tail:
+                self._turn_text_parts.append(tail)
                 await self.push_frame(LLMTextFrame(text=tail), direction)
             await self.push_frame(frame, direction)
             return

@@ -11,6 +11,7 @@ from pipecat.frames.frames import (
     EndFrame,
     InputAudioRawFrame,
     LLMFullResponseEndFrame,
+    LLMFullResponseStartFrame,
     LLMTextFrame,
     TTSSpeakFrame,
     TranscriptionFrame,
@@ -30,6 +31,7 @@ from api.bot import (
     build_pipeline_components,
     build_rtvi_observer_params,
     build_stt_keyterms,
+    should_defer_completed_end_call,
     validate_end_call_request,
 )
 from api.human_touch import HumanTouchProcessor, Humanizer, breath_variants, cough_variants
@@ -143,6 +145,7 @@ def test_scenario_specific_edge_cases_and_turn2_continuity():
     assert "calling from V Company" not in cod.opening_summary_template
     assert "you will be receiving it " in cod.role_prompt
     assert "different time" in cod.role_prompt
+    assert "cannot edit amount" in cod.role_prompt
     assert "family member ordered" in cod.role_prompt
     assert "paid by UPI already" in cod.role_prompt
     assert "guard/neighbor" in cod.role_prompt
@@ -327,6 +330,46 @@ def test_validate_end_call_request_guardrails():
     assert "service complaints" in END_CALL_DESCRIPTION
     assert "Sorry for disturbing you. Have a good day." in END_CALL_DESCRIPTION
     assert END_CALL_CLOSINGS["completed"].startswith("Thank you")
+    assert should_defer_completed_end_call("completed", True)
+    assert not should_defer_completed_end_call("completed", False)
+    assert not should_defer_completed_end_call("stop", True)
+
+
+@pytest.mark.asyncio
+async def test_output_guardrail_tracks_same_turn_questions():
+    import asyncio
+
+    guardrail = OutputGuardrailProcessor()
+    collector = _Collector()
+    pipeline = Pipeline([guardrail, collector])
+    worker = PipelineWorker(
+        pipeline,
+        params=PipelineParams(allow_interruptions=False),
+        enable_rtvi=False,
+        enable_turn_tracking=False,
+    )
+    runner = WorkerRunner(handle_sigint=False, handle_sigterm=False)
+    await runner.add_workers(worker)
+
+    snapshots = []
+
+    @worker.event_handler("on_pipeline_started")
+    async def on_started(worker_ref, frame):
+        await worker_ref.queue_frame(LLMFullResponseStartFrame())
+        await worker_ref.queue_frame(LLMTextFrame(text="Got it, marked cancelled. Anything else?"))
+        await worker_ref.queue_frame(LLMFullResponseEndFrame())
+        await asyncio.sleep(0.05)
+        snapshots.append(guardrail.current_turn_asked_question())
+
+        await worker_ref.queue_frame(LLMFullResponseStartFrame())
+        await worker_ref.queue_frame(LLMTextFrame(text="Okay, I see."))
+        await worker_ref.queue_frame(LLMFullResponseEndFrame())
+        await asyncio.sleep(0.05)
+        snapshots.append(guardrail.current_turn_asked_question())
+        await worker_ref.queue_frame(EndFrame())
+
+    await runner.run()
+    assert snapshots == [True, False]
 
 
 @pytest.mark.asyncio

@@ -143,6 +143,11 @@ def validate_end_call_request(reason: str, bot_turns_started: int) -> tuple[bool
     return True, clean_reason
 
 
+def should_defer_completed_end_call(reason: str, current_turn_asked_question: bool) -> bool:
+    """Defer `completed` hangup when the LLM asked a question in the very same turn."""
+    return reason == "completed" and current_turn_asked_question
+
+
 def build_rtvi_observer_params() -> RTVIObserverParams:
     """Build RTVI observer settings so client speaker state follows filtered Silero VAD."""
     return RTVIObserverParams(
@@ -420,6 +425,18 @@ async def run_voice_bot(websocket: WebSocket, config: VoiceSessionConfig) -> Non
             await params.result_callback(
                 {"ok": False, "error": detail},
                 properties=FunctionCallResultProperties(run_llm=True),
+            )
+            return
+
+        if should_defer_completed_end_call(detail, output_guardrail.current_turn_asked_question()):
+            logger.warning("end_call('completed') deferred because Anu just asked a question")
+            await params.result_callback(
+                {
+                    "ok": False,
+                    "deferred": True,
+                    "error": "Wait for the caller to reply to your question before ending the call.",
+                },
+                properties=FunctionCallResultProperties(run_llm=False),
             )
             return
 
